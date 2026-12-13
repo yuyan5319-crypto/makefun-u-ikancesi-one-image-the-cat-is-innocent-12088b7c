@@ -1,300 +1,401 @@
 #!/usr/bin/env python3
 """One Image: The Cat Is Innocent.
 
-A single-frame visual joke drawn entirely with PIL shapes: a perfectly
-composed orange cat sits beneath a (slightly crooked) halo, gazing off
-to the side as if nothing in the world could concern it. One clue
-solves the crime at a glance -- a trail of white flour pawprints runs
-from the burst flour sack, across the kitchen tiles, and stops exactly
-at the cat, whose one front paw is dusted white.
+Pure-standard-library raster illustration (no PIL, no third-party code):
+a tiny supersampling canvas with scanline fills for rectangles, ellipses
+and polygons, stamped thick strokes, alpha blending via byte-translation
+tables, and a hand-rolled PNG encoder (zlib + struct).
 
-Writes a 1024x1024 PNG to $MAKEFUN_OUTPUT_DIR/entry.png (default
-/output/entry.png). No external assets, no fonts, no network.
+The gag, readable at a glance: an orange cat sits primly under a slightly
+crooked golden halo, half-lidded eyes sliding away from the evidence.
+Behind it a flour sack has burst open, and a trail of white flour
+pawprints crosses the kitchen tiles and stops right at the cat's one
+flour-dusted paw. Whiskers carry a suspicious white blob.
+
+Writes a 1024x1024 PNG to $MAKEFUN_OUTPUT_DIR/entry.png
+(default /output/entry.png). No assets, no fonts, no network.
 """
 import math
 import os
 import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
-
-S = 2                      # supersample factor, downscaled at the end
-W = H = 1024 * S
+OUT = 1024            # final image edge, px
+SS = 2                # supersample factor; drawn at 2048, box-downsampled
+W = OUT * SS
 random.seed(12088)
 
-
-def sc(v):
-    return v * S
-
-
-def box(x0, y0, x1, y1):
-    return [sc(x0), sc(y0), sc(x1), sc(y1)]
-
-
-def pts(seq):
-    return [(sc(x), sc(y)) for x, y in seq]
-
-
 # palette ---------------------------------------------------------------
-WALL_TOP = (38, 92, 102)
-WALL_BOT = (24, 64, 76)
+WALL_TOP = (40, 96, 106)
+WALL_BOT = (23, 62, 74)
+GLOW = (255, 224, 168)
+CREAM_FRAME = (240, 232, 210)
+SKY = (176, 216, 228)
+SUN = (255, 214, 110)
+CLOUD = (250, 252, 252)
 FLOOR_A = (233, 220, 196)
-FLOOR_B = (196, 90, 74)
+FLOOR_B = (198, 92, 76)
+GROUT = (122, 98, 86)
 ORANGE = (238, 140, 52)
-ORANGE_D = (203, 105, 34)
+ORANGE_D = (201, 103, 32)
 CREAM = (252, 240, 220)
 PINK = (242, 150, 150)
 INK = (43, 36, 38)
 FLOUR = (250, 248, 242)
-SACK = (214, 182, 128)
+FLOUR_RIM = (198, 172, 142)
+SACK = (216, 184, 130)
 SACK_D = (178, 146, 96)
+SACK_IN = (122, 94, 58)
+LABEL = (244, 232, 204)
+GOLD_D = (214, 164, 44)
+GOLD = (255, 216, 96)
+WHITE = (255, 255, 255)
+IRIS = (72, 138, 84)
+BLUSH = (244, 170, 140)
+SHADOW = (86, 58, 48)
 
 
 def lerp(a, b, t):
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-def background(d, img):
-    for y in range(0, 700, 4):
-        d.rectangle([0, sc(y), W, sc(y + 4)],
-                    fill=lerp(WALL_TOP, WALL_BOT, y / 700))
-    # soft pool of light behind the cat
-    glow = Image.new("L", (W, H), 0)
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse(box(430, 60, 1010, 760), fill=90)
-    glow = glow.filter(ImageFilter.GaussianBlur(sc(90)))
-    img.paste(Image.new("RGB", (W, H), (255, 226, 170)), (0, 0), glow)
-    d = ImageDraw.Draw(img)
-    # window, upper left, with a calm blue sky the cat pretends to watch
-    d.rounded_rectangle(box(66, 70, 330, 356), radius=sc(14),
-                        fill=(176, 216, 228), outline=(240, 232, 210),
-                        width=sc(14))
-    d.line(pts([(198, 78), (198, 348)]), fill=(240, 232, 210), width=sc(10))
-    d.line(pts([(74, 213), (322, 213)]), fill=(240, 232, 210), width=sc(10))
-    d.ellipse(box(104, 104, 168, 168), fill=(255, 214, 110))
-    for cx, cy, r in [(238, 138, 30), (272, 128, 22), (140, 286, 24),
-                       (176, 278, 17)]:
-        d.ellipse(box(cx - r, cy - r * 0.55, cx + r, cy + r * 0.55),
-                  fill=(250, 252, 252))
-    # skirting board
-    d.rectangle(box(0, 672, 1024, 700), fill=(240, 232, 210))
-    # checkered kitchen floor in perspective-ish rows
+class Canvas:
+    """RGB canvas as three byte planes; spans are slice assignments."""
+
+    def __init__(self, size):
+        self.n = size
+        self.planes = [bytearray(size * size) for _ in range(3)]
+        self._tables = {}
+
+    def _table(self, src, alpha):
+        key = (src, alpha)
+        tab = self._tables.get(key)
+        if tab is None:
+            keep = 1.0 - alpha
+            tab = bytes(min(255, int(i * keep + src * alpha + 0.5))
+                        for i in range(256))
+            self._tables[key] = tab
+        return tab
+
+    def span(self, y, x0, x1, color, alpha=1.0):
+        """Fill device-pixel span [x0, x1) on row y."""
+        if y < 0 or y >= self.n:
+            return
+        x0 = max(0, x0)
+        x1 = min(self.n, x1)
+        if x1 <= x0:
+            return
+        base = y * self.n
+        a, b = base + x0, base + x1
+        if alpha >= 0.999:
+            for ch in range(3):
+                self.planes[ch][a:b] = bytes([color[ch]]) * (b - a)
+        elif alpha > 0.001:
+            for ch in range(3):
+                plane = self.planes[ch]
+                plane[a:b] = plane[a:b].translate(
+                    self._table(color[ch], alpha))
+
+    # -- shapes, all in logical 1024-space coordinates ------------------
+    def rect(self, x0, y0, x1, y1, color, alpha=1.0):
+        dx0, dx1 = int(x0 * SS), int(x1 * SS)
+        for y in range(int(y0 * SS), int(y1 * SS)):
+            self.span(y, dx0, dx1, color, alpha)
+
+    def ellipse(self, cx, cy, rx, ry, color, alpha=1.0):
+        dcx, dcy = cx * SS, cy * SS
+        drx, dry = max(1.0, rx * SS), max(1.0, ry * SS)
+        for y in range(int(dcy - dry), int(dcy + dry) + 1):
+            t = (y + 0.5 - dcy) / dry
+            if -1.0 <= t <= 1.0:
+                dx = drx * math.sqrt(1.0 - t * t)
+                self.span(y, int(dcx - dx), int(dcx + dx), color, alpha)
+
+    def polygon(self, points, color, alpha=1.0):
+        ys = [p[1] for p in points]
+        edges = list(zip(points, points[1:] + points[:1]))
+        for y in range(int(min(ys) * SS), int(max(ys) * SS) + 1):
+            yc = (y + 0.5) / SS
+            hits = []
+            for (ax, ay), (bx, by) in edges:
+                if (ay <= yc < by) or (by <= yc < ay):
+                    hits.append(ax + (bx - ax) * (yc - ay) / (by - ay))
+            hits.sort()
+            for i in range(0, len(hits) - 1, 2):
+                self.span(y, int(hits[i] * SS), int(hits[i + 1] * SS),
+                          color, alpha)
+
+    def rounded_rect(self, x0, y0, x1, y1, r, color, alpha=1.0):
+        self.rect(x0 + r, y0, x1 - r, y1, color, alpha)
+        self.rect(x0, y0 + r, x1, y1 - r, color, alpha)
+        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
+            self.ellipse(cx, cy, r, r, color, alpha)
+
+    def line(self, p0, p1, width, color, alpha=1.0):
+        """Thick stroke: stamp filled circles along the segment."""
+        dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        steps = max(1, int(dist / max(1.5, width * 0.32)))
+        r = width / 2.0
+        for i in range(steps + 1):
+            t = i / steps
+            self.ellipse(p0[0] + (p1[0] - p0[0]) * t,
+                          p0[1] + (p1[1] - p0[1]) * t, r, r, color, alpha)
+
+    def polyline(self, points, width, color, alpha=1.0):
+        for a, b in zip(points, points[1:]):
+            self.line(a, b, width, color, alpha)
+
+    def arc(self, cx, cy, rx, ry, start_deg, end_deg, width, color,
+            alpha=1.0):
+        sweep = end_deg - start_deg
+        steps = max(8, int(abs(sweep) / 3))
+        pts = []
+        for i in range(steps + 1):
+            a = math.radians(start_deg + sweep * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polyline(pts, width, color, alpha)
+
+    def chord_top(self, cx, cy, rx, ry, color):
+        """Filled top half of an ellipse (a heavy eyelid)."""
+        pts = [(cx + rx * math.cos(math.radians(a)),
+                cy + ry * math.sin(math.radians(a)))
+               for a in range(180, 361, 6)]
+        self.polygon(pts, color)
+
+    def downsample(self):
+        """Box-average SSxSS blocks into three OUTxOUT planes."""
+        src = self.planes
+        dst = [bytearray(OUT * OUT) for _ in range(3)]
+        n = self.n
+        for ch in range(3):
+            s, d = src[ch], dst[ch]
+            di = 0
+            for y in range(OUT):
+                r0 = (2 * y) * n
+                r1 = r0 + n
+                for x in range(OUT):
+                    i = 2 * x
+                    d[di] = (s[r0 + i] + s[r0 + i + 1] +
+                             s[r1 + i] + s[r1 + i + 1] + 2) >> 2
+                    di += 1
+        return dst
+
+
+def write_png(path, planes):
+    raw = bytearray()
+    for y in range(OUT):
+        raw.append(0)                       # filter: none
+        row = bytearray(OUT * 3)
+        base = y * OUT
+        for ch in range(3):
+            row[ch::3] = planes[ch][base:base + OUT]
+        raw += row
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", OUT, OUT, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
+           chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
+
+
+# scene -------------------------------------------------------------------
+def background(c):
+    for y in range(0, 700, 2):              # wall gradient
+        c.rect(0, y, 1024, y + 2, lerp(WALL_TOP, WALL_BOT, y / 700))
+    # pool of light on the cat: radial falloff in small segments, each
+    # pre-blended over the wall gradient so no ring banding can show
+    for gy in range(30, 700, 4):
+        base = lerp(WALL_TOP, WALL_BOT, gy / 700)
+        for gx in range(380, 1024, 6):
+            t = ((gx + 3 - 726) / 345) ** 2 + ((gy + 2 - 420) / 395) ** 2
+            if t < 1.0:
+                jitter = ((gx * 73856093 ^ gy * 19349663) % 100) / 100 - 0.5
+                c.rect(gx, gy, gx + 6, gy + 4,
+                       lerp(base, GLOW,
+                            0.52 * (1.0 - t) ** 1.3 + 0.035 * jitter))
+    # window upper-left: the innocent view the cat pretends to study
+    c.rounded_rect(66, 70, 330, 356, 16, CREAM_FRAME)
+    c.rounded_rect(80, 84, 316, 342, 10, SKY)
+    c.ellipse(136, 136, 32, 32, SUN)
+    for cx, cy, r in ((238, 138, 30), (272, 128, 22), (140, 286, 24),
+                      (176, 278, 17)):
+        c.ellipse(cx, cy, r, r * 0.55, CLOUD)
+    c.rect(192, 84, 204, 342, CREAM_FRAME)
+    c.rect(80, 207, 316, 219, CREAM_FRAME)
+    c.rect(0, 672, 1024, 700, CREAM_FRAME)     # skirting board
     rows = [(700, 758, 128), (758, 828, 146), (828, 916, 170),
             (916, 1024, 200)]
-    for ri, (y0, y1, tw) in enumerate(rows):
-        x = -((ri % 2) * tw // 2)
-        ci = ri
+    for ri, (y0, y1, tw) in enumerate(rows):   # checkered floor
+        x, ci = -((ri % 2) * tw // 2), ri
         while x < 1024:
-            d.rectangle(box(x, y0, x + tw, y1),
-                        fill=FLOOR_A if ci % 2 == 0 else FLOOR_B)
+            c.rect(x, y0, x + tw, y1, FLOOR_A if ci % 2 == 0 else FLOOR_B)
             x += tw
             ci += 1
-        d.line(pts([(0, y0), (1024, y0)]), fill=(120, 96, 84), width=sc(3))
-    return d
+        c.rect(0, y0, 1024, y0 + 3, GROUT)
 
 
-def flour_sack(d):
+def flour_sack(c):
     """The burst sack on the left: the scene of the crime."""
-    # spilled flour pool
-    d.ellipse(box(30, 806, 430, 936), fill=FLOUR)
-    d.ellipse(box(90, 782, 380, 900), fill=(255, 253, 248))
-    # sack body, tipped over toward the cat
-    d.rounded_rectangle(box(96, 606, 344, 848), radius=sc(46), fill=SACK)
-    d.polygon(pts([(110, 668), (150, 588), (238, 566), (318, 612),
-                   (336, 676), (250, 644), (160, 652)]), fill=SACK_D)
-    # torn mouth with flour pouring out
-    d.polygon(pts([(286, 660), (348, 700), (330, 838), (268, 820),
-                   (292, 740)]), fill=(120, 92, 58))
-    d.polygon(pts([(300, 700), (348, 730), (338, 838), (292, 820),
-                   (306, 762)]), fill=FLOUR)
-    # stitched label patch (blank, no text needed for the gag)
-    d.rounded_rectangle(box(150, 700, 262, 786), radius=sc(10),
-                        fill=(244, 232, 204), outline=SACK_D, width=sc(4))
-    # wheat stalk pictogram on the label: this was the flour
-    d.line(pts([(206, 772), (206, 712)]), fill=SACK_D, width=sc(6))
+    c.ellipse(230, 872, 205, 66, FLOUR)        # spilled pool
+    c.ellipse(235, 844, 148, 58, (255, 253, 248))
+    c.rounded_rect(96, 606, 344, 848, 46, SACK)
+    c.polygon([(108, 666), (146, 596), (292, 584), (338, 660),
+               (250, 640), (158, 650)], SACK_D)               # folded top
+    c.polygon([(286, 660), (348, 700), (330, 838), (268, 820),
+               (292, 740)], SACK_IN)                          # torn mouth
+    c.polygon([(300, 700), (348, 730), (338, 838), (292, 820),
+               (306, 762)], FLOUR)                            # pouring out
+    c.rounded_rect(150, 700, 262, 786, 10, LABEL)             # label patch
+    c.line((206, 772), (206, 712), 6, SACK_D)                 # wheat mark
     for i in range(4):
         yy = 722 + i * 13
-        d.line(pts([(206, yy + 12), (184, yy)]), fill=SACK_D, width=sc(6))
-        d.line(pts([(206, yy + 12), (228, yy)]), fill=SACK_D, width=sc(6))
-    # flour dust burst marks
-    for ang in range(-70, 81, 25):
-        x0, y0 = 330, 690
-        x1 = x0 + 78 * math.cos(math.radians(ang))
-        y1 = y0 + 78 * math.sin(math.radians(ang))
-        d.line(pts([(x0, y0), (x1, y1)]), fill=FLOUR, width=sc(7))
-    # scattered flour specks
-    for _ in range(90):
-        x = random.gauss(240, 150)
-        y = random.gauss(850, 60)
+        c.line((206, yy + 12), (184, yy), 6, SACK_D)
+        c.line((206, yy + 12), (228, yy), 6, SACK_D)
+    for ang in range(-64, 75, 23):                            # dust burst
+        a = math.radians(ang)
+        c.line((334, 692), (334 + 44 * math.cos(a), 692 + 44 * math.sin(a)),
+               4, FLOUR, 0.7)
+    for _ in range(90):                                       # specks
+        x, y = random.gauss(240, 150), random.gauss(850, 60)
         r = random.uniform(2, 6)
-        d.ellipse(box(x - r, y - r, x + r, y + r), fill=FLOUR)
+        c.ellipse(x, y, r, r, FLOUR)
 
 
-def pawprint(d, cx, cy, size, angle_deg, alpha_color=FLOUR):
-    """One flour pawprint: main pad plus four toes, rotated."""
+def pawprint(c, cx, cy, size, angle_deg, color):
     a = math.radians(angle_deg)
     ca, sa = math.cos(a), math.sin(a)
 
     def place(dx, dy, rx, ry):
-        x = cx + dx * ca - dy * sa
-        y = cy + dx * sa + dy * ca
-        d.ellipse(box(x - rx, y - ry, x + rx, y + ry), fill=alpha_color)
+        c.ellipse(cx + dx * ca - dy * sa, cy + dx * sa + dy * ca,
+                  rx, ry, color)
 
-    place(0, size * 0.28, size * 0.52, size * 0.42)          # main pad
-    for dx, dy in [(-0.62, -0.34), (-0.22, -0.58), (0.22, -0.58),
-                   (0.62, -0.34)]:
+    place(0, size * 0.28, size * 0.52, size * 0.42)           # main pad
+    for dx, dy in ((-0.62, -0.34), (-0.22, -0.58), (0.22, -0.58),
+                   (0.62, -0.34)):
         place(dx * size, dy * size, size * 0.20, size * 0.27)
 
 
-def paw_trail(d):
+def paw_trail(c):
     """THE clue: prints walk from the sack and stop at the cat."""
-    trail = [(404, 884, 32, 72), (462, 936, 35, 80), (540, 896, 37, 70),
-             (606, 952, 40, 82), (676, 916, 40, 72)]
-    for x, y, s, ang in trail:
-        # warm rim under each print so white flour reads on cream tiles too
-        pawprint(d, x + 3, y + 5, s * 1.12, ang, (196, 170, 140))
-        pawprint(d, x, y, s, ang)
+    # foreground tiles only, alternating stride, last print lands just
+    # short of the flour-dusted left paw at (690, 910)
+    for x, y, s, ang in ((392, 898, 30, 68), (450, 954, 32, 78),
+                         (524, 920, 34, 68), (586, 970, 35, 80),
+                         (634, 946, 34, 70)):
+        pawprint(c, x + 3, y + 5, s * 1.12, ang, FLOUR_RIM)
+        pawprint(c, x, y, s, ang, FLOUR)
 
 
-def cat(d):
+def cat(c):
     """The suspect: prim, upright, far too calm. Centre-right."""
     cx = 748
-    # tail sweeping round the side (front curl is drawn after the body)
-    d.arc(box(cx - 252, 690, cx + 214, 968), start=6, end=198,
-          fill=ORANGE, width=sc(56))
-    # haunches + body: a neat pear
-    d.ellipse(box(cx - 196, 612, cx + 196, 952), fill=ORANGE)
-    d.polygon(pts([(cx - 150, 660), (cx + 150, 660), (cx + 196, 900),
-                   (cx - 196, 900)]), fill=ORANGE)
-    d.ellipse(box(cx - 196, 612, cx + 196, 952), fill=ORANGE)
-    # cream chest bib
-    d.ellipse(box(cx - 92, 560, cx + 92, 900), fill=CREAM)
-    # body stripes on the flanks
-    for side in (-1, 1):
-        for i, yy in enumerate([700, 762, 824]):
-            x0 = cx + side * (150 - i * 8)
-            d.arc(box(x0 - 44, yy - 26, x0 + 44, yy + 40),
-                  start=300 if side < 0 else 160,
-                  end=60 if side < 0 else 20, fill=ORANGE_D, width=sc(13))
-    # front legs, placed together like a statue
-    for dx in (-58, 58):
-        d.rounded_rectangle(box(cx + dx - 34, 716, cx + dx + 34, 936),
-                            radius=sc(32), fill=ORANGE)
-    # paws: left one orange and clean, right one dusted white with flour
-    d.ellipse(box(cx - 104, 902, cx - 12, 962), fill=ORANGE)
-    d.ellipse(box(cx + 12, 902, cx + 104, 962), fill=FLOUR)
+    c.arc(cx, 812, 232, 132, 148, 206, 54, ORANGE)            # tail, left
+    c.arc(cx, 812, 232, 132, -26, 32, 54, ORANGE)             # tail, right
+    c.ellipse(cx, 768, 192, 158, ORANGE)                      # haunches
+    c.polygon([(cx - 148, 652), (cx + 148, 652), (cx + 192, 878),
+               (cx - 192, 878)], ORANGE)
+    c.ellipse(cx, 768, 192, 158, ORANGE)
+    c.ellipse(cx, 716, 92, 158, CREAM)                        # chest bib
+    for side in (-1, 1):                                      # flank stripes
+        for i, yy in enumerate((692, 752, 812)):
+            c.line((cx + side * (178 - i * 6), yy),
+                   (cx + side * (132 - i * 4), yy + 20), 13, ORANGE_D)
+    for dx in (-58, 58):                                      # front legs
+        c.rounded_rect(cx + dx - 34, 702, cx + dx + 34, 914, 32, ORANGE)
+    # guilty paw on the sack side, where the print trail ends; the other
+    # paw is spotless, as any innocent cat would point out
+    for dx in (-58, 58):                                      # paw outlines
+        c.ellipse(cx + dx, 913, 48, 30, ORANGE_D)
+    c.ellipse(cx - 58, 910, 46, 29, FLOUR)                    # guilty paw
+    c.ellipse(cx + 58, 910, 46, 29, ORANGE)                   # clean paw
     for dx in (-76, -48, 48, 76):
-        d.line(pts([(cx + dx, 918), (cx + dx, 946)]),
-               fill=ORANGE_D, width=sc(5))
-    # a few flour specks drifting off the guilty paw
-    for _ in range(26):
-        x = cx + 58 + random.gauss(0, 42)
-        y = 930 + random.gauss(0, 20)
+        c.line((cx + dx, 896), (cx + dx, 924), 5, ORANGE_D)
+    for _ in range(16):                                       # flour drift
+        x = cx - 58 + random.gauss(0, 34)
+        y = 912 + random.gauss(0, 14)
         r = random.uniform(2, 5)
-        d.ellipse(box(x - r, y - r, x + r, y + r), fill=FLOUR)
-
-    # tail tip curled in front of the haunches, striped, flour-dusted
-    d.arc(box(cx - 230, 806, cx + 196, 992), start=24, end=168,
-          fill=ORANGE, width=sc(46))
-    # leg separation lines so the statue pose reads at thumbnail size
-    for dx in (-92, -24, 24, 92):
-        d.line(pts([(cx + dx, 760), (cx + dx, 900)]),
-               fill=ORANGE_D, width=sc(6))
-    # ears
-    for side in (-1, 1):
+        c.ellipse(x, y, r, r, FLOUR)
+    # tail tip wrapped round the right side, striped
+    c.polyline([(cx + 128, 884), (cx + 190, 910), (cx + 228, 884)],
+               44, ORANGE)
+    c.line((cx + 196, 886), (cx + 206, 918), 9, ORANGE_D)
+    c.line((cx + 224, 868), (cx + 232, 898), 9, ORANGE_D)
+    for dx in (-92, -24, 24, 92):                             # leg seams
+        c.line((cx + dx, 748), (cx + dx, 880), 6, ORANGE_D)
+    for side in (-1, 1):                                      # ears
         ex = cx + side * 118
-        d.polygon(pts([(ex - 62, 330), (ex + side * 30, 168),
-                       (ex + 74, 316)]), fill=ORANGE)
-        d.polygon(pts([(ex - 30, 314), (ex + side * 24, 216),
-                       (ex + 44, 304)]), fill=PINK)
-    # head
-    d.ellipse(box(cx - 168, 252, cx + 168, 580), fill=ORANGE)
-    # forehead stripes
-    for dx in (-64, 0, 64):
-        d.line(pts([(cx + dx, 268), (cx + dx, 330)]),
-               fill=ORANGE_D, width=sc(14))
-    # cream muzzle
-    d.ellipse(box(cx - 104, 430, cx + 104, 572), fill=CREAM)
-    # eyes: half-lidded, looking pointedly AWAY from the evidence (right)
+        c.polygon([(ex - 62, 330), (ex + side * 30, 168),
+                   (ex + 74, 316)], ORANGE)
+        c.polygon([(ex - 30, 314), (ex + side * 24, 216),
+                   (ex + 44, 304)], PINK)
+    c.ellipse(cx, 416, 168, 164, ORANGE)                      # head
+    for dx in (-64, 0, 64):                                   # brow stripes
+        c.line((cx + dx, 270), (cx + dx, 330), 14, ORANGE_D)
+    c.ellipse(cx, 501, 104, 71, CREAM)                        # muzzle
     for dx in (-78, 78):
-        d.ellipse(box(cx + dx - 34, 372, cx + dx + 34, 440), fill=(255, 255, 255))
-        d.ellipse(box(cx + dx + 6, 384, cx + dx + 34, 432), fill=(74, 140, 84))
-        d.ellipse(box(cx + dx + 16, 392, cx + dx + 28, 424), fill=INK)
-        d.ellipse(box(cx + dx + 20, 396, cx + dx + 27, 404),
-                  fill=(255, 255, 255))
-        # heavy innocent eyelid
-        d.chord(box(cx + dx - 36, 362, cx + dx + 36, 436), start=180,
-                end=360, fill=ORANGE)
-        d.arc(box(cx + dx - 36, 362, cx + dx + 36, 436), start=180,
-              end=360, fill=ORANGE_D, width=sc(6))
-    # raised brows: who, me?
-    for dx in (-78, 78):
-        d.arc(box(cx + dx - 40, 322, cx + dx + 40, 372), start=200,
-              end=340, fill=ORANGE_D, width=sc(9))
-    # nose + tiny smug mouth
-    d.polygon(pts([(cx - 20, 462), (cx + 20, 462), (cx, 486)]), fill=PINK)
-    d.arc(box(cx - 44, 470, cx, 514), start=20, end=130, fill=INK,
-          width=sc(6))
-    d.arc(box(cx, 470, cx + 44, 514), start=50, end=160, fill=INK,
-          width=sc(6))
-    # whiskers, one carrying a suspicious flour blob
-    for side in (-1, 1):
-        for i, dy in enumerate([-14, 6, 26]):
-            d.line(pts([(cx + side * 70, 478 + dy),
-                        (cx + side * 196, 462 + dy * 2)]),
-                   fill=(255, 255, 255), width=sc(5))
-    d.ellipse(box(cx - 196, 440, cx - 158, 472), fill=FLOUR)
-    # blush of pure innocence
-    for dx in (-128, 128):
-        d.ellipse(box(cx + dx - 30, 452, cx + dx + 30, 486),
-                   fill=(244, 170, 140))
+        ex = cx + dx
+        c.ellipse(ex, 406, 34, 34, WHITE)                     # eye white
+        c.ellipse(ex + 20, 408, 14, 24, IRIS)                 # gaze slides
+        c.ellipse(ex + 22, 408, 6, 16, INK)                   #   away, right
+        c.ellipse(ex + 25, 400, 3.5, 4, WHITE)
+        c.chord_top(ex, 399, 36, 37, ORANGE)                  # heavy lid
+        c.arc(ex, 399, 36, 37, 180, 360, 6, ORANGE_D)
+        c.arc(ex, 347, 40, 25, 200, 340, 9, ORANGE_D)         # raised brow
+    c.polygon([(cx - 20, 462), (cx + 20, 462), (cx, 486)], PINK)   # nose
+    c.arc(cx - 22, 492, 22, 22, 20, 130, 6, INK)              # smug mouth
+    c.arc(cx + 22, 492, 22, 22, 50, 160, 6, INK)
+    for side in (-1, 1):                                      # whiskers
+        for dy in (-14, 6, 26):
+            c.line((cx + side * 70, 478 + dy),
+                   (cx + side * 196, 462 + dy * 2), 5, WHITE)
+    c.ellipse(cx - 177, 456, 19, 16, FLOUR)                   # flour blob
+    for dx in (-128, 128):                                    # blush
+        c.ellipse(cx + dx, 469, 30, 17, BLUSH, 0.75)
 
 
-def halo(d):
+def halo(c):
     """A golden halo, tilted just enough to give the game away."""
     cx, cy = 748, 150
     tilt = math.radians(-9)
-    for width, colour in [(26, (214, 164, 44)), (16, (255, 214, 92))]:
-        pts_ring = []
+    for width, colour in ((26, GOLD_D), (16, GOLD)):
+        pts = []
         for t in range(0, 361, 4):
             a = math.radians(t)
             x, y = 118 * math.cos(a), 34 * math.sin(a)
-            pts_ring.append((cx + x * math.cos(tilt) - y * math.sin(tilt),
-                             cy + x * math.sin(tilt) + y * math.cos(tilt)))
-        d.line(pts(pts_ring), fill=colour, width=sc(width), joint="curve")
-    for sx, sy in [(612, 96), (886, 118), (748, 66)]:
-        d.polygon(pts([(sx, sy - 20), (sx + 6, sy - 6), (sx + 20, sy),
-                       (sx + 6, sy + 6), (sx, sy + 20), (sx - 6, sy + 6),
-                       (sx - 20, sy), (sx - 6, sy - 6)]),
-                  fill=(255, 226, 130))
+            pts.append((cx + x * math.cos(tilt) - y * math.sin(tilt),
+                        cy + x * math.sin(tilt) + y * math.cos(tilt)))
+        c.polyline(pts, width, colour)
+    for sx, sy in ((612, 96), (886, 118), (748, 66)):         # sparkles
+        c.polygon([(sx, sy - 20), (sx + 6, sy - 6), (sx + 20, sy),
+                   (sx + 6, sy + 6), (sx, sy + 20), (sx - 6, sy + 6),
+                   (sx - 20, sy), (sx - 6, sy - 6)], (255, 226, 130))
 
 
 def main():
-    img = Image.new("RGB", (W, H), WALL_BOT)
-    d = background(ImageDraw.Draw(img), img)
-    flour_sack(d)
-    # soft shadow under the cat
-    shadow = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(shadow).ellipse(box(520, 896, 986, 986), fill=110)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(sc(16)))
-    img.paste(Image.new("RGB", (W, H), (90, 60, 50)), (0, 0), shadow)
-    d = ImageDraw.Draw(img)
-    cat(d)
-    paw_trail(d)
-    halo(d)
-    # gentle vignette
-    vig = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(vig).ellipse(box(-260, -260, 1284, 1284), fill=255)
-    vig = vig.filter(ImageFilter.GaussianBlur(sc(180)))
-    img = Image.composite(img, Image.new("RGB", (W, H), (16, 40, 48)), vig)
-    img = img.resize((1024, 1024), Image.LANCZOS)
+    c = Canvas(W)
+    background(c)
+    flour_sack(c)
+    c.ellipse(753, 928, 228, 40, SHADOW, 0.38)                # soft shadow
+    c.ellipse(753, 928, 175, 30, SHADOW, 0.22)
+    cat(c)
+    paw_trail(c)
+    halo(c)
+    planes = c.downsample()
+    assert all(len(p) == OUT * OUT for p in planes)
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "entry.png")
-    img.save(path, "PNG", optimize=True)
-    size = os.path.getsize(path)
-    assert img.size == (1024, 1024), img.size
+    size = write_png(path, planes)
     assert size <= 1_048_576, size
-    print(f"wrote {path} {img.size[0]}x{img.size[1]} {size} bytes")
+    print(f"wrote {path} {OUT}x{OUT} {size} bytes")
 
 
 if __name__ == "__main__":
